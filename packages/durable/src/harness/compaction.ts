@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Draft } from "@earendil-works/chord/delta";
 import type { AssistantMessage, Message, ModelThinkingLevel, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 import { CompactionEntry } from "../entries.ts";
 import { defineTask } from "../tasks.ts";
@@ -171,12 +171,21 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 			// The context at `tail` is immutable, so this is the range `select` chose.
 			const view = await runtime.context(runtime.conversationId, context, { at: tail });
 			const cut = view.entries.findIndex((entry) => entry.id === firstKept);
+			let source: readonly Message[] | undefined = summarizedMessages(view, cut);
+			await runtime.hooks.each("beforeCompactRequest", async (hook) => {
+				if (source === undefined) return;
+				const messages = source;
+				// A thrown hook is reported by the runner. Do not send the original in its place.
+				source = undefined;
+				source = (await hook({ messages }, runtime, context))?.messages ?? messages;
+			});
+			if (source === undefined) return failProjection(runtime, context);
 			const now = runtime.now();
 			const messages: Message[] = [
 				{ role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: now },
 				{
 					role: "user",
-					content: [{ type: "text", text: summaryPrompt(summarizedMessages(view, cut), task.input.instructions) }],
+					content: [{ type: "text", text: summaryPrompt(source, task.input.instructions) }],
 					timestamp: now,
 				},
 			];
@@ -350,28 +359,6 @@ export function summarizedMessages(view: ContextView, cut: number): Message[] {
 	return orderToolResults(view.contributions.slice(0, cut).flat());
 }
 
-/**
- * Size of a request over `view` followed by `extra` (spec §8.3): the usage of the newest assistant appended after the
- * head marker, whose request included the marker, plus estimates of the messages after it; without one, estimates of
- * every message.
- */
-export function estimateContext(view: ContextView, extra: readonly Message[]): number {
-	let measured: AssistantMessage | undefined;
-	const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
-	for (let index = view.entries.length - 1; index >= 0 && measured === undefined; index--) {
-		if (view.entries[index]!.id <= after) continue;
-		measured = view.contributions[index]!.findLast(
-			(message): message is AssistantMessage =>
-				message.role === "assistant" && calculateContextTokens(message.usage) > 0,
-		);
-	}
-	const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
-	let tokens = measured === undefined ? 0 : calculateContextTokens(measured.usage);
-	for (const message of view.messages.slice(from)) tokens += estimateMessageTokens(message);
-	for (const message of extra) tokens += estimateMessageTokens(message);
-	return tokens;
-}
-
 /** The summary of a clean `stop` with text and no tool call; anything else is not a summary. */
 function summaryText(message: AssistantMessage): string | undefined {
 	if (message.stopReason !== "stop" || message.content.some((content) => content.type === "toolCall"))
@@ -490,6 +477,14 @@ async function placeSummary(
 				}
 			: { entryId: (await tx.appendEntry(runtime.conversationId, entry)).id };
 	return { status: "terminal", outcome: { status: "completed", result } };
+}
+
+async function failProjection(runtime: Runtime, context: Context): Promise<void> {
+	const message = "Summary projection failed";
+	await runtime.commit(async (tx) => {
+		failCompactionStatus(await tx.doc(LiveDoc, runtime.conversationId), runtime.taskId, message);
+		return { status: "terminal", outcome: { status: "failed", error: { message } } };
+	}, context);
 }
 
 /** Remove the status and complete without a summary. */

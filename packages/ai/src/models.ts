@@ -123,7 +123,11 @@ export interface ModelsRequestTransforms {
 }
 
 export type ModelsApiStreamOptions<TApi extends Api> = ApiStreamOptions<TApi> & ModelsRequestTransforms;
-export type ModelsSimpleStreamOptions = SimpleStreamOptions & ModelsRequestTransforms;
+export type ModelsSimpleStreamOptions = SimpleStreamOptions &
+	ModelsRequestTransforms & {
+		/** Project the normalized request after resolving credentials, just before calling the provider. */
+		transformTranscript?: (transcript: TranscriptContext) => Promise<TranscriptContext>;
+	};
 export type ModelsDeferredFetchOptions = DeferredFetchOptions & ModelsRequestTransforms;
 export type ModelsDeferredCancelOptions = DeferredCancelOptions & ModelsRequestTransforms;
 export type ModelsImagesOptions = ImagesOptions & ModelsRequestTransforms;
@@ -961,8 +965,11 @@ class ModelsImpl implements MutableModels {
 			model,
 			async () => {
 				const provider = this.requireChatProvider(model);
-				const { requestModel, requestOptions } = await this.applyAuth(model, options);
-				return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
+				const { transformTranscript, ...rest } = options ?? {};
+				const { requestModel, requestOptions } = await this.applyAuth(model, rest);
+				const request = transformTranscript ? await transformTranscript(transcript) : transcript;
+				options?.signal?.throwIfAborted();
+				return provider.streamSimple(requestModel, request, requestOptions as SimpleStreamOptions);
 			},
 			observeModelRequest(model, options, false),
 			options?.signal,

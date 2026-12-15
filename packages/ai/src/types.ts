@@ -830,6 +830,8 @@ declare const transcriptContextBrand: unique symbol;
  */
 export type TranscriptContext = {
 	messages: Message[];
+	/** The owner's measured assistant index, null to count from scratch. Absent for untracked transcripts. */
+	readonly usageIndex?: number | null;
 	readonly [transcriptContextBrand]: true;
 };
 

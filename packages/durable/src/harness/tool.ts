@@ -256,6 +256,14 @@ export const ToolTask = defineTask<ToolTaskInput, ToolTaskCheckpoint, ToolTaskRe
 				}, context);
 				return run(runtime, task.input, call, tool, args, { wake, checkpoint }, context);
 			}
+			if (tool === undefined && replay === "safe") {
+				const on = await retiredChildren(runtime, call.name, context);
+				if (on.length)
+					return runtime.commit(
+						() => ({ status: "waiting", checkpoint: task.state.checkpoint, on, policy: "allSettled" }),
+						context,
+					);
+			}
 			// A woken run may have restarted external work that nothing will collect now.
 			if (wake !== undefined && tool !== undefined)
 				await cancel(runtime, task.input, call, tool, args, checkpoint, context);
@@ -332,6 +340,23 @@ async function parkAtGate(
 		);
 		await reject(runtime, input, call, tool, invalid, context);
 	}
+}
+
+/** Preserve the execute checkpoint. On wake we settle normally, without reviving the missing parent. */
+async function retiredChildren(runtime: Runtime, parent: string, context: Context): Promise<TaskId[]> {
+	let names: ReadonlySet<string> | undefined;
+	await runtime.hooks.each("drainRetired", async (hook) => {
+		names ??= hook(parent);
+	});
+	const on: TaskId[] = [];
+	if (!names?.size) return on;
+	for (const child of await runtime.ownedTasks(context)) {
+		if (child.kind !== ToolTask.definition.name) continue;
+		// The task kind identifies the input shape of this owned call.
+		const input = child.input as ToolTaskInput;
+		if (input.kind === "nested" && names.has(input.call.name)) on.push(child.id);
+	}
+	return on;
 }
 
 /**

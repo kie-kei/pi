@@ -94,9 +94,25 @@ function getLastAssistantUsageInfo(messages: readonly Message[]): { usage: Usage
 	return usageInfo;
 }
 
+function measurement(messages: readonly Message[], index: number | null | undefined) {
+	if (index === undefined) return getLastAssistantUsageInfo(messages);
+	if (index === null) return;
+	const message = messages[index];
+	if (
+		message?.role !== "assistant" ||
+		message.stopReason === "error" ||
+		message.stopReason === "aborted" ||
+		message.stopReason === "deferred" ||
+		calculateContextTokens(message.usage) <= 0
+	)
+		return;
+	return { usage: message.usage, index };
+}
+
 export function estimateContextTokens(context: TranscriptContext | readonly Message[]): ContextUsageEstimate {
-	const messages = "messages" in context ? context.messages : context;
-	const usageInfo = getLastAssistantUsageInfo(messages);
+	// The public API also accepts plain message arrays without transcript metadata.
+	const { messages, usageIndex } = "messages" in context ? context : { messages: context, usageIndex: undefined };
+	const usageInfo = measurement(messages, usageIndex);
 	if (usageInfo) {
 		const usageTokens = calculateContextTokens(usageInfo.usage);
 		let trailingTokens = 0;

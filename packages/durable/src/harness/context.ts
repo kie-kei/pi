@@ -1,10 +1,31 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
-import { SystemEntry } from "../entries.ts";
+import type {
+	Api,
+	AssistantMessage,
+	Message,
+	Model,
+	ToolCall,
+	ToolResultMessage,
+	TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { calculateContextTokens, estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import { defineDoc } from "../documents.ts";
+import { AssistantEntry, SystemEntry } from "../entries.ts";
 import { idFromNumber } from "../ids.ts";
 import type { SessionImpl } from "../session/session.ts";
-import type { ContextEdit, ConversationId, Cursor, EntryId, EntryQuery, EntryRecord, Storage } from "../types.ts";
-import type { ContextView } from "./types.ts";
+import type {
+	ContextEdit,
+	ConversationId,
+	Cursor,
+	DocumentReader,
+	EntryId,
+	EntryQuery,
+	EntryRecord,
+	Storage,
+	Tx,
+} from "../types.ts";
+import type { ContextProjector, ContextView } from "./types.ts";
 
 const SCAN_PAGE_SIZE = 256;
 const EXCLUDED_STOP_REASONS: ReadonlySet<AssistantMessage["stopReason"]> = new Set(["aborted", "error", "deferred"]);
@@ -379,4 +400,116 @@ function missingResult(call: ToolCall, timestamp: number): ToolResultMessage {
 		details: { reason: "missing_result" },
 		timestamp,
 	});
+}
+
+/** A pointer into immutable history, not a second usage ledger. No prompt, credentials or message digests. */
+export type RequestBinding = { key: string | null; index: number };
+const Measurement = defineDoc<{ last?: RequestBinding & { entry: EntryId } }>({
+	kind: "pi.context-measurement",
+	scope: "conversation",
+	version: 1,
+	history: "latest",
+	fork: "initial",
+	initial: () => ({}),
+	checkpointWhen: () => true,
+});
+
+/** Record only successful measured requests. Older installs, imports and forks start without a binding. */
+export async function bindMeasurement(
+	tx: Tx,
+	id: ConversationId,
+	entry: EntryId,
+	message: AssistantMessage,
+	binding?: RequestBinding,
+) {
+	if (calculateContextTokens(message.usage) <= 0) return;
+	const state = await tx.doc(Measurement, id);
+	if (binding === undefined) delete state.last;
+	else state.last = { entry, key: binding.key, index: binding.index };
+}
+
+type Source = {
+	readonly conversationId: ConversationId;
+	readonly read: DocumentReader;
+	readonly projectContext?: ContextProjector;
+};
+
+/** A changed head can keep the measured assistant itself. Edits can replace earlier messages without changing time. */
+async function usageIndex(
+	source: Source,
+	view: ContextView,
+	model: Model<Api>,
+	messages: readonly Message[],
+	key: string | null,
+	context: Context,
+): Promise<number | null> {
+	const last = (await source.read.snapshot(Measurement, source.conversationId, context))?.last;
+	if (!last || key !== last.key || (view.head && last.entry <= view.head.id)) return null;
+	const candidate = messages[last.index];
+	if (
+		candidate?.role !== "assistant" ||
+		candidate.provider !== model.provider ||
+		candidate.model !== model.id ||
+		candidate.api !== model.api
+	)
+		return null;
+	for (let i = view.entries.length - 1; i >= 0; i--) {
+		const entry = view.entries[i]!;
+		if (entry.id === last.entry) {
+			// Both objects come from this same frozen view, even on a reopen. A rewritten output is not measured.
+			return AssistantEntry.is(entry) && view.contributions[i]?.[0] === candidate ? last.index : null;
+		}
+		if (entry.id < last.entry || entry.edits?.length || entry.model?.some((message) => message.role === "system"))
+			break;
+	}
+	return null;
+}
+
+/** Resolve the same projected request for threshold, inspection and dispatch. Only dispatch can bind a new reading. */
+export async function projectRequest(
+	source: Source,
+	view: ContextView,
+	model: Model<Api> | undefined,
+	messages: readonly Message[],
+	context: Context,
+): Promise<{ transcript: TranscriptContext; binding: RequestBinding | undefined }> {
+	const project = source.projectContext;
+	const projection =
+		project && model
+			? await project({ messages, model, read: source.read, conversationId: source.conversationId }, context)
+			: { messages, key: null };
+	// null denotes the built-in projection. An unversioned custom projection cannot bind a measurement.
+	const key = model && messages === view.messages ? projection.key : undefined;
+	const transcript = normalizeContext({ messages: [...projection.messages] });
+	const index =
+		model && key !== undefined ? await usageIndex(source, view, model, transcript.messages, key, context) : null;
+	const binding = key !== undefined ? { key, index: transcript.messages.length } : undefined;
+	return { transcript: { ...transcript, usageIndex: index }, binding };
+}
+
+export async function contextBudget(
+	source: Source,
+	view: ContextView,
+	model: Model<Api> | undefined,
+	context: Context,
+	extra: readonly Message[] = [],
+) {
+	const messages = extra.length ? [...view.messages, ...extra] : view.messages;
+	const { transcript } = await projectRequest(source, view, model, messages, context);
+	return estimateContextTokens(transcript);
+}
+
+/** An unversioned change to a measured prefix must not make pi-ai select an older usage on its own. */
+export function replaceMessages(transcript: TranscriptContext, messages: readonly Message[]): TranscriptContext {
+	const index = transcript.usageIndex;
+	let usageIndex = index ?? null;
+	if (index != null) {
+		for (let i = 0; i <= index; i++) {
+			if (messages[i] !== transcript.messages[i]) {
+				usageIndex = null;
+				break;
+			}
+		}
+	}
+	return { ...transcript, messages: [...messages], usageIndex };
 }

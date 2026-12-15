@@ -36,6 +36,7 @@ export type ChatSetup = {
 	now: () => number;
 	/** `HarnessOptions.identity`. */
 	identity?: HarnessOptions["identity"];
+	projectContext?: HarnessOptions["projectContext"];
 };
 
 export function chatSetup(options: RegisterFauxProviderOptions = {}): ChatSetup {
@@ -58,6 +59,7 @@ export async function openChat(
 			models: setup.models,
 			registry: setup.registry,
 			settings: setup.settings,
+			...(setup.projectContext && { projectContext: setup.projectContext }),
 			...(setup.identity === undefined ? {} : { identity: setup.identity }),
 			...(options.env === undefined
 				? {}

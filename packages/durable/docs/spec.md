@@ -3595,6 +3595,11 @@ consuming commit may rerun them. Abort errors always propagate.
 | hook | composition | ordinary throw |
 |---|---|---|
 | `beforeRequest` | replacement chain | report, continue |
+| `beforeDispatch` | replacement chain after authentication | report, prevent dispatch |
+| `recoverRequest` | first durable repair wins | report, continue |
+| `retryAfter` | first nonnegative safe integer delay wins | report, continue |
+| `drainRetired` | first set of names wins | report, continue |
+| `beforeCompactRequest` | summary source replacement chain | report, fail compaction |
 | `beforeProviderRequest` | replacement chain | report, continue |
 | `afterResponse` | all observers | report, continue |
 | `onYield` | first result wins: a continuation or tasks | report, continue |
@@ -3635,6 +3640,17 @@ interface HookApi extends DocumentReader {
 }
 
 interface GenerationHooks {
+  beforeDispatch(
+    request: {
+      readonly messages: readonly Message[];
+      readonly budget: ContextUsageEstimate;
+      readonly threshold: number | undefined;
+    },
+    api: HookApi,
+    context: Context,
+  ): HookResult<{ readonly messages: readonly Message[]; readonly transient?: boolean }>;
+  recoverRequest(message: AssistantMessage, api: HookApi, context: Context): HookResult<boolean>;
+  retryAfter(message: AssistantMessage, attempt: number): number | undefined;
   /** Before every request attempt, including recovery; the result is used for that request only. */
   beforeRequest(
     request: { readonly messages: readonly Message[] },
@@ -3696,6 +3712,8 @@ type GateSleep = { readonly until?: number; readonly signals?: readonly SignalKe
 type ToolHookCall = ToolCall & { readonly parent?: { readonly taskId: TaskId; readonly callId: string } };
 
 interface ToolHooks {
+  /** An unavailable replay-safe parent waits for named existing nested calls at its execute checkpoint. */
+  drainRetired(parent: string): ReadonlySet<string> | undefined;
   /** Before intent; replaces the arguments, blocks the call with error text, or parks it at its gates (below). */
   beforeTool(
     call: ToolHookCall,
@@ -3715,6 +3733,11 @@ interface ToolHooks {
 }
 
 interface CompactionHooks {
+  beforeCompactRequest(
+    request: { readonly messages: readonly Message[] },
+    api: HookApi,
+    context: Context,
+  ): HookResult<{ readonly messages: readonly Message[] }>;
   /**
    * After range selection, before summarizing; the first decision wins. `entries` are the active entries the summary
    * replaces, the head marker first, and `messages` their model context, the summarizer's source; `firstKept` is the
@@ -5459,14 +5482,19 @@ The run's inputs live in `pi.live.run`, not in the task input.
   `request`, `retry`, `poll`, and the next `prepare`.
 - Before that commit, `prepare` checks the compaction thresholds (section 8.7)
   when the compaction policy (section 8.7) is enabled, the model's
-  `contextWindow` is positive, and `compacted` is absent. The estimate starts at
-  the newest assistant message in the committed model context whose entry was
-  appended after the head marker (all qualify without one) and whose usage is
-  nonzero: pi-ai `calculateContextTokens()` of its usage, plus pi-ai
-  `estimateMessageTokens()` of every context message after it and of the planned
-  system messages. Its request included the marker, because a head is placed
-  only while no request is in flight. Without such a message, every message is
-  estimated. Both thresholds apply only when range selection finds a cut.
+  `contextWindow` is positive, and `compacted` is absent. The estimate uses the
+  projected messages, including planned system messages. The latest-only
+  conversation document `pi.context-measurement` binds a successful nonzero
+  reading to the assistant entry, model, projection key and message position
+  in the same commit, independently of `pi.usage`. Do not bind a response if
+  the conversation advanced past the request cutoff before that commit, or
+  the response identifies a different model. A fork starts unbound.
+  The reading must follow the head and all edits and system changes. The
+  unmodified assistant must still occupy that position under the same model
+  and projection. If so, use pi-ai `calculateContextTokens()` plus estimates of
+  later messages. Otherwise estimate all projected messages. Never fall back
+  to a usage from an older prefix or infer ordering from timestamps. Both
+  thresholds apply only when range selection finds a cut.
   - Above `contextWindow - reserveTokens`, the blocking threshold: instead of
     appending, one commit creates a compaction owned by the generation with reason
     `threshold`, adds its status, and commits `waiting` on it with `allSettled`
@@ -5516,7 +5544,11 @@ The run's inputs live in `pi.live.run`, not in the task input.
   (section 4.1), so Storage gets them at the next commit that reads `pi.live`
   or within `settings.progress.persistWithinMs`.
   Before streaming, the `beforeRequest` chain may
-  replace the messages for this request only. Once pi-ai has built the provider
+  replace the messages for this request only. After authentication, apply the
+  host projection again, then run `beforeDispatch` with the estimate. A failed
+  projection prevents dispatch. Only a small display-only change to the last
+  message may opt into `transient` to preserve the binding. Pass the applicable
+  usage index (or explicit null) to pi-ai. Once pi-ai has built the provider
   request body, the `beforeProviderRequest` chain may replace it, again for this
   request only; it runs each time pi-ai builds a body. After a close, recovery resends
   the same committed messages with the same pinned model, thinking level, and
@@ -5567,10 +5599,13 @@ The run's inputs live in `pi.live.run`, not in the task input.
     including a second one, is never retried and fails like the non-retryable
     errors below. A `stop` or `length` response is never classified as overflow;
     the next threshold check handles silent overflow.
-  - `error` that `isRetryableAssistantError()` accepts while the settings'
-    retry policy allows another attempt (`enabled` and `attempt <= maxRetries`,
-    so `maxRetries` counts retries after the first attempt): append the error entry and sleep
-    (section 5.6) until `until = now + retryDelayMs(policy, attempt)` at `retry`.
+  - For a non-overflow `error`, a `recoverRequest` hook may return true only
+    after durably repairing the request. Append the error and retry immediately.
+    The hook must bound its repairs. Otherwise, when the retry policy allows
+    another attempt (`enabled` and `attempt <= maxRetries`), use the first valid
+    `retryAfter` delay, or `retryDelayMs(policy, attempt)` when
+    `isRetryableAssistantError()` accepts it. With a delay, append the error
+    entry and sleep (section 5.6) until `now + delay` at `retry`.
   - any other `error`, or `aborted` without an abort mark: append the error
     entry, settle the inputs `unanswered` with `model_error`, remove `run` and
     `generation`, and fail.

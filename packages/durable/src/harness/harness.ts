@@ -45,7 +45,7 @@ import type {
 import { ROOT_CONVERSATION_ID } from "../types.ts";
 import { AgentDoc, configure, createAgent, resolveAgent, resolveSettings } from "./agent.ts";
 import { createCompaction } from "./compaction.ts";
-import { readContext } from "./context.ts";
+import { contextBudget, readContext } from "./context.ts";
 import { InboxDoc, withdrawAbortedInputs } from "./inbox.ts";
 import { LIMITS_RESTARTS, LiveDoc, settleSchedulerOutcome } from "./live.ts";
 import { ProviderDoc } from "./provider.ts";
@@ -98,6 +98,8 @@ type CreateOptions = { readonly agent?: AgentChange; readonly init?: Conversatio
 
 /** Harness-private services used by Conversation handles. */
 type ConversationHost<Tool extends ToolRegistration> = {
+	readonly models: () => Models;
+	readonly projectContext?: HarnessOptions["projectContext"];
 	readonly harness: HarnessImpl<Tool>;
 	readonly storage: Storage;
 	readonly tasks: TaskScheduler;
@@ -155,6 +157,18 @@ class ConversationImpl<Tool extends ToolRegistration> implements Conversation {
 
 	commit<T>(change: (tx: Tx) => T | Promise<T>, context: Context, options?: CommitOptions): Promise<T> {
 		return this.#host.harness.commitWith(change, context, { conversationId: this.id }, options);
+	}
+
+	async contextBudget(context: Context) {
+		const { harness, models, projectContext } = this.#host;
+		const ref = (await this.agent(context)).model;
+		const model = ref && models().getModel(ref.provider, ref.modelId);
+		return contextBudget(
+			{ conversationId: this.id, read: harness, ...(projectContext && { projectContext }) },
+			await this.context(context),
+			model,
+			context,
+		);
 	}
 
 	context(context: Context, options?: { readonly at?: EntryId }): Promise<ContextView> {
@@ -238,12 +252,14 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 		this.#report = report;
 		this.#hostSettings = hostSettings;
 		const settings = () => resolveSettings(hostSettings());
+		const models = currentModels(options.models, options.identity);
 		this.#tasks = new TaskScheduler({
 			telemetry: options.telemetry,
 			session: this,
 			storage,
 			registry: options.registry,
-			models: currentModels(options.models, options.identity),
+			models,
+			projectContext: options.projectContext,
 			agent: (id, snapshot, callContext) => this.resolveAgent(id, snapshot as RegistrySnapshot<Tool>, callContext),
 			settings,
 			env: (id, callContext) => this.buildEnv(id, callContext),
@@ -270,6 +286,8 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 			subscribeBlocked: (listener) => this.#tasks.subscribeBlocked(listener),
 		});
 		this.#host = {
+			models,
+			projectContext: options.projectContext,
 			harness: this,
 			storage,
 			tasks: this.#tasks,

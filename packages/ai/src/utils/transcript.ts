@@ -108,7 +108,11 @@ export function getCurrentSystemPrompt(messages: TranscriptMessages): string {
 export function collapseSystemMessages(context: TranscriptContext): TranscriptContext {
 	const head = getCurrentSystemMessage(context.messages);
 	const messages = context.messages.filter((message) => message.role !== "system");
-	return { messages: head ? [head, ...messages] : messages } as TranscriptContext;
+	// A collapsed transcript cannot inherit an index into a different message sequence.
+	return {
+		messages: head ? [head, ...messages] : messages,
+		...(context.usageIndex === undefined ? {} : { usageIndex: null }),
+	} as TranscriptContext;
 }
 
 /** Keep later system messages in place when the model accepts them; otherwise collapse them. */

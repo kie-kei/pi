@@ -42,6 +42,22 @@ const model: Model<"openai-responses"> = {
 };
 
 describe("context token estimation", () => {
+	it("respects the transcript owner's measurement boundary without changing reported usage", () => {
+		const messages = [createAssistant(200, 2000), createAssistant(100, 9900)];
+		const transcript = normalizeContext({ messages });
+		const edited = { ...transcript, usageIndex: null };
+		expect(estimateContextTokens(edited)).toEqual({
+			tokens: 4,
+			usageTokens: 0,
+			trailingTokens: 4,
+			lastUsageIndex: null,
+		});
+		expect(buildBaseOptions(model, edited).maxTokens).toBe(5900);
+		expect(estimateContextTokens({ ...transcript, usageIndex: 1 }).tokens).toBe(9900);
+		expect(estimateContextTokens(transcript).tokens).toBe(2002);
+		expect(messages[1]!.usage.totalTokens).toBe(9900);
+	});
+
 	// Regression for #10497: large new inputs need more room than chars/4 allows.
 	it("reserves 3.5 characters per token for new text when limiting output", () => {
 		const context = normalizeContext({

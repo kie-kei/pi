@@ -18,6 +18,7 @@ import type {
 	Usage,
 	UserMessage,
 } from "@earendil-works/pi-ai";
+import type { ContextUsageEstimate } from "@earendil-works/pi-ai/utils/estimate";
 import type { Static } from "@earendil-works/pi-schema";
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import type { ExecutionEnv, ShellOutputSkip, ShellOutputWindow } from "../env/index.ts";
@@ -793,6 +794,22 @@ export type EnvTarget = {
 	readonly read: DocumentReader;
 };
 
+/**
+ * A read-only projection used for estimates and again after authentication. A non-secret key certifies a stable
+ * prefix: appending non-system messages must preserve earlier messages and their positions under the same key.
+ * Preserve unchanged assistant objects. A replaced, hidden or moved measured output forces a recount.
+ * Omit the key if the projection depends on mutable inputs that cannot be versioned. No usage is then reused.
+ */
+export type ContextProjector = (
+	request: {
+		readonly messages: readonly Message[];
+		readonly model: Model<Api>;
+		readonly read: DocumentReader;
+		readonly conversationId: ConversationId;
+	},
+	context: Context,
+) => Promise<{ readonly messages: readonly Message[]; readonly key?: string }>;
+
 export type HarnessOptions<Tool extends ToolRegistration = ToolRegistration> = {
 	/** Host-owned adapter for content-free admission/phase telemetry; propagation and metrics are optional. */
 	readonly telemetry?: TelemetryContext;
@@ -801,6 +818,7 @@ export type HarnessOptions<Tool extends ToolRegistration = ToolRegistration> = {
 	 * one, called at each use, so a host can replace its model configuration without reopening the Harness.
 	 */
 	readonly models: Models | (() => Models);
+	readonly projectContext?: ContextProjector;
 	/**
 	 * How model requests identify the app to providers, merged field by field over `DEFAULT_HARNESS_IDENTITY`
 	 * (`{ attribution: PI_ATTRIBUTION }`, provider attribution to pi). It applies to every request through the Harness's
@@ -959,6 +977,8 @@ export interface Conversation {
 	 * `fork(at)` would start with, without creating a conversation.
 	 */
 	context(context: Context, options?: { readonly at?: EntryId }): Promise<ContextView>;
+	/** Estimate the committed working context for the current model, without dispatching a request. */
+	contextBudget(context: Context): Promise<ContextUsageEstimate>;
 	/** Fork-aware history of this conversation, newest first unless `query.order` is `ascending`. */
 	entries(
 		query: Omit<EntryQuery, "conversationId">,
@@ -1096,6 +1116,24 @@ export type HookResult<T> = T | undefined | Promise<T | undefined>;
 
 /** Hooks of the built-in generation task. */
 export interface GenerationHooks {
+	/** Project each attempt after authentication, before serialization. A failed projection prevents dispatch. */
+	beforeDispatch(
+		request: {
+			readonly messages: readonly Message[];
+			readonly budget: ContextUsageEstimate;
+			readonly threshold: number | undefined;
+		},
+		api: HookApi,
+		context: Context,
+	): HookResult<{
+		readonly messages: readonly Message[];
+		/** A small display-only addition to the final message, not a rewrite of history. */
+		readonly transient?: boolean;
+	}>;
+	/** Return true only after a durable repair of a rejected request. Retry the same input without backoff. */
+	recoverRequest(message: AssistantMessage, api: HookApi, context: Context): HookResult<boolean>;
+	/** A delay for a provider error inside the enabled retry budget. First delay wins, otherwise use normal classification. */
+	retryAfter(message: AssistantMessage, attempt: number): number | undefined;
 	/** Before every request attempt, including recovery; the result is used for that request only. */
 	beforeRequest(
 		request: { readonly messages: readonly Message[] },
@@ -1184,6 +1222,8 @@ export type GateSleep = { readonly until?: number; readonly signals?: readonly S
 
 /** Hooks of the built-in tool task, for model-issued and nested calls. */
 export interface ToolHooks {
+	/** While recovering an unavailable replay-safe parent, wait for these existing nested calls before interrupting it. */
+	drainRetired(parent: string): ReadonlySet<string> | undefined;
 	/**
 	 * Before intent; `arguments` replace the call's arguments, and the first `block` or `sleep` stops the chain. A throw
 	 * blocks. A `sleep` parks the call before it runs (spec suspendable §5): every wake, and every registry change, runs
@@ -1221,6 +1261,12 @@ export interface ToolHooks {
 
 /** Hooks of the built-in compaction task. */
 export interface CompactionHooks {
+	/** Project the pinned source on each summary attempt, without changing its cut. A failed projection stops the summary. */
+	beforeCompactRequest(
+		request: { readonly messages: readonly Message[] },
+		api: HookApi,
+		context: Context,
+	): HookResult<{ readonly messages: readonly Message[] }>;
 	/**
 	 * After range selection, before summarizing; the first decision wins. `entries` are the active entries the summary
 	 * replaces, the head marker first, and `messages` their model context, the summarizer's source; `firstKept` is the

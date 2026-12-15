@@ -24,6 +24,7 @@ import {
 	defineTask,
 	defineTool,
 	type EntryRecord,
+	GenerationTask,
 	type Harness,
 	type JsonObject,
 	LiveDoc,
@@ -1066,6 +1067,28 @@ describe("background threshold compaction", () => {
 });
 
 describe("blocking threshold compaction", () => {
+	it.each([
+		{ original: 800, replacement: 25, summaries: 0 },
+		{ original: 25, replacement: 800, summaries: 1 },
+	])(
+		"uses the edited prefix when its size changes from $original to $replacement",
+		async ({ original, replacement, summaries }) => {
+			const chat = await open({ contextWindow: 2000, policy: { ...BLOCKING, reserveTokens: 1000 } });
+			try {
+				await turn(chat, text("u1", original), "ok");
+				const first = (await allEntries(chat.root)).find((e) => e.kind === "pi.user")!;
+				const edits = [{ target: first.id, action: "replace", messages: [user(text("u1", replacement))] }] as const;
+				const write = await chat.root.submit({ type: "write", entry: { kind: "app.resize", edits } }, context);
+				await write.wait(context);
+				chat.faux.summaries.push(summary());
+				await turn(chat, text("u2", 400), "ok");
+				expect(chat.faux.summaryRequests).toHaveLength(summaries);
+			} finally {
+				await chat.harness.close(context);
+			}
+		},
+	);
+
 	it("waits for its compaction, which appends the summary before the request", async () => {
 		const chat = await open({ contextWindow: 1000 });
 		await history(chat);
@@ -1333,6 +1356,99 @@ describe("overflow compaction", () => {
 });
 
 describe("compaction estimates and interactions", () => {
+	it("does not bind a response across an edit committed while the provider was working", async () => {
+		const chat = await open();
+		try {
+			await turn(chat, text("u1", 800), "a1");
+			const first = (await allEntries(chat.root)).find((e) => e.kind === "pi.user")!;
+			chat.faux.agent.push(async () => {
+				await chat.root.commit(
+					(tx) =>
+						tx.appendEntry(chat.root.id, {
+							kind: "app.resize",
+							edits: [{ target: first.id, action: "replace", messages: [user("short")] }],
+						}),
+					context,
+				);
+				return answer("a2");
+			});
+			const submitted = await chat.root.submit({ type: "input", content: "u2" }, context);
+			expect((await submitted.wait(context)).status).toBe("done");
+			expect((await chat.root.contextBudget(context)).usageTokens).toBe(0);
+			await turn(chat, "u3", "a3");
+			expect((await chat.root.contextBudget(context)).usageTokens).toBeGreaterThan(0);
+		} finally {
+			await chat.harness.close(context);
+		}
+	});
+
+	it("requires the same model, projection and measured output, including after a reopen", async () => {
+		const path = await sqlitePath();
+		const setup = chatSetup({ models: [{ id: "faux-1" }, { id: "other" }] });
+		let key: string | undefined = "v1";
+		let mask = false;
+		setup.projectContext = async ({ messages }) => ({
+			...(key !== undefined && { key }),
+			messages: messages.map((m) => (mask && m.role === "assistant" ? { ...m, content: [] } : m)),
+		});
+		const chat = await openChat(await openNodeSqliteStorage(path), setup);
+		chat.harness.resume();
+		setup.faux.setResponses([answer("a1")]);
+		const submitted = await chat.root.submit({ type: "input", content: "u1" }, context);
+		expect((await submitted.wait(context)).status).toBe("done");
+		const initial = await chat.root.contextBudget(context);
+		expect(initial.usageTokens).toBeGreaterThan(0);
+		await chat.harness.close(context);
+		const { root, harness } = await openChat(await openNodeSqliteStorage(path), setup);
+		try {
+			const measured = async () => (await root.contextBudget(context)).usageTokens;
+			expect(await measured()).toBe(initial.usageTokens);
+			mask = true;
+			expect(await measured()).toBe(0);
+			mask = false;
+			key = "v2";
+			expect(await measured()).toBe(0);
+			key = undefined;
+			expect(await measured()).toBe(0);
+			key = "v1";
+			await root.configure({ model: { provider: "faux", modelId: "other" } }, context);
+			expect(await measured()).toBe(0);
+			await root.configure({ model: { provider: "faux", modelId: "faux-1" } }, context);
+			expect(await measured()).toBe(initial.usageTokens);
+		} finally {
+			await harness.close(context);
+		}
+	});
+
+	it("does not bind an unversioned change to the request or send anything when a filter fails", async () => {
+		const chat = await open();
+		try {
+			await turn(chat, "u1", "a1");
+			addHooks(chat.setup.registry, GenerationTask, { beforeDispatch: () => ({ messages: [user("different")] }) });
+			await turn(chat, "u2", "a2");
+			expect((await chat.root.contextBudget(context)).usageTokens).toBe(0);
+			addHooks(chat.setup.registry, GenerationTask, {
+				beforeDispatch: () => {
+					throw new Error("unavailable");
+				},
+			});
+			const submission = await chat.root.submit({ type: "input", content: "private" }, context);
+			expect((await submission.wait(context)).status).toBe("unanswered");
+			expect(chat.faux.agentRequests).toHaveLength(2);
+			addHooks(chat.setup.registry, CompactionTask, {
+				beforeCompactRequest: () => {
+					throw new Error("unavailable");
+				},
+			});
+			chat.setup.settings.compaction = { ...MANUAL, keepRecentTokens: 1 };
+			const outcome = await result(chat, await chat.root.compact(undefined, context));
+			expect(outcome.status).toBe("failed");
+			expect(chat.faux.summaryRequests).toHaveLength(0);
+		} finally {
+			await chat.harness.close(context);
+		}
+	});
+
 	for (const clock of ["real", "fixed"] as const) {
 		it(`ignores usage measured before a summary placed mid-run (${clock} clock)`, async () => {
 			const setup = chatSetup({ models: [{ id: "faux-1", contextWindow: 2000, maxTokens: 900 }] });

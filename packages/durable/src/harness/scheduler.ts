@@ -228,6 +228,7 @@ export type TaskSchedulerOptions = {
 	readonly registry: RegistryReader;
 	/** The host's current model access (`HarnessOptions.models`); read at each access. */
 	readonly models: () => Models;
+	readonly projectContext?: HarnessOptions["projectContext"];
 	/** Resolve a conversation's agent against a snapshot; the runtime calls it at most once per phase. */
 	readonly agent: (conversationId: ConversationId, snapshot: RegistrySnapshot, context: Context) => Promise<Agent>;
 	/** Resolve the settings; read at each access. */
@@ -325,6 +326,7 @@ export class TaskScheduler {
 	readonly #storage: Storage;
 	readonly #registry: RegistryReader;
 	readonly #models: () => Models;
+	readonly #projectContext: HarnessOptions["projectContext"];
 	readonly #agent: TaskSchedulerOptions["agent"];
 	readonly #settings: TaskSchedulerOptions["settings"];
 	readonly #env: TaskSchedulerOptions["env"];
@@ -457,6 +459,7 @@ export class TaskScheduler {
 		this.#storage = options.storage;
 		this.#registry = options.registry;
 		this.#models = options.models;
+		this.#projectContext = options.projectContext;
 		this.#agent = options.agent;
 		this.#settings = options.settings;
 		this.#env = options.env;
@@ -2821,6 +2824,7 @@ export class TaskScheduler {
 			taskId: invocation.taskId as TaskId<JsonValue>,
 			conversationId: invocation.conversationId,
 			signal: invocation.controller.signal,
+			...(this.#projectContext && { projectContext: this.#projectContext }),
 			get models() {
 				return models();
 			},

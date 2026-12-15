@@ -7,10 +7,11 @@ import type {
 	DeferredHandle,
 	Message,
 	Model,
+	ModelsSimpleStreamOptions,
 	ModelThinkingLevel,
-	SimpleStreamOptions,
 	ToolCall,
 } from "@earendil-works/pi-ai";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
@@ -31,7 +32,8 @@ import type {
 	TypedEntry,
 } from "../types.ts";
 import { addTools, agentHooks, sectionExtension } from "./agent.ts";
-import { compactionPolicy, createCompaction, estimateContext, selectCut } from "./compaction.ts";
+import { compactionPolicy, createCompaction, selectCut } from "./compaction.ts";
+import { bindMeasurement, contextBudget, projectRequest, type RequestBinding, replaceMessages } from "./context.ts";
 import { applyBoundary, type Boundary, hasQueuedReset, prepareBoundary, withdrawQueuedInputs } from "./inbox.ts";
 import {
 	cutOffCount,
@@ -162,6 +164,8 @@ export type GenerationResult = { entryId: EntryId };
 type Runtime = TaskRuntime<GenerationInput, GenerationCheckpoint, GenerationResult, GenerationHooks>;
 type Next = NextTaskState<GenerationCheckpoint, GenerationResult>;
 
+type BoundRequest = RequestBinding & { cutoff: EntryId };
+
 /** What classification needs from the request that produced a message. */
 type Request = {
 	readonly attempt: number;
@@ -171,6 +175,7 @@ type Request = {
 	readonly cutoff: EntryId;
 	/** Committed model context through `cutoff`, when the phase already derived it. */
 	readonly messages?: readonly Message[];
+	readonly binding?: BoundRequest;
 	/** Set when the message came from polling, so a still deferred result polls strictly later. */
 	readonly pollAt?: number;
 };
@@ -251,10 +256,12 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 			const entries = planSystemEntries(view, desired, agent.tools, runtime.now());
 			const threshold =
 				compacted === undefined
-					? thresholdCompaction(
+					? await thresholdCompaction(
+							runtime,
+							context,
 							view,
 							entries,
-							resolved.contextWindow,
+							resolved,
 							compactionPolicy(settings, model, agent.compaction),
 						)
 					: undefined;
@@ -313,16 +320,36 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 				const replaced = await hook({ messages }, runtime, context);
 				if (replaced !== undefined) messages = replaced.messages;
 			});
-			const options: SimpleStreamOptions = {
+			let binding: RequestBinding | undefined;
+			const options: ModelsSimpleStreamOptions = {
 				...streamOptions,
 				signal: runtime.signal,
 				telemetry: context.telemetry,
 				sessionId: await ensureProviderSessionId(runtime, context),
 				...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
-				onPayload: (payload) => providerPayload(runtime, model, payload, context),
+				onPayload: async (payload) => {
+					const result = await providerPayload(runtime, model, payload, context);
+					if (result !== payload) binding = undefined;
+					return result;
+				},
+				transformTranscript: async () => {
+					const request = await dispatchContext(runtime, view, model, messages, context);
+					binding = request.binding;
+					return request.transcript;
+				},
 			};
 			const message = await streamResponse(runtime, model, messages, options, attempt, context);
-			const request = { attempt, compacted, model: ref, thinkingLevel, cutoff, messages: view.messages };
+			if (message.provider !== model.provider || message.model !== model.id || message.api !== model.api)
+				binding = undefined;
+			const request = {
+				attempt,
+				compacted,
+				model: ref,
+				thinkingLevel,
+				cutoff,
+				messages: view.messages,
+				...(binding && { binding: { ...binding, cutoff } }),
+			};
 			await classify(runtime, request, message, context);
 		},
 		/** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
@@ -519,15 +546,21 @@ function createToolTask(
  * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
  * cut. The caller starts a background one only while no compaction is listed.
  */
-function thresholdCompaction(
+async function thresholdCompaction(
+	runtime: Runtime,
+	context: Context,
 	view: ContextView,
 	planned: readonly { readonly model?: readonly Message[] }[],
-	contextWindow: number,
+	model: Model<Api>,
 	policy: CompactionPolicy,
-): "blocking" | "background" | undefined {
+): Promise<"blocking" | "background" | undefined> {
+	const contextWindow = model.contextWindow;
 	if (!policy.enabled || contextWindow <= 0) return undefined;
-	const tokens = estimateContext(
+	const { tokens } = await contextBudget(
+		{ conversationId: runtime.conversationId, read: runtime, projectContext: runtime.projectContext },
 		view,
+		model,
+		context,
 		planned.flatMap((entry) => entry.model ?? []),
 	);
 	const blocking = contextWindow - policy.reserveTokens;
@@ -736,6 +769,53 @@ export async function convertPartial(tx: Tx, live: Draft<LiveState>, conversatio
 	await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" });
 }
 
+/** Resolve the host projection after authentication. A failing hook may not leak the unfiltered input. */
+async function dispatchContext(
+	runtime: Runtime,
+	view: ContextView,
+	model: Model<Api>,
+	messages: readonly Message[],
+	context: Context,
+) {
+	const request = await projectRequest(
+		{ conversationId: runtime.conversationId, read: runtime, projectContext: runtime.projectContext },
+		view,
+		model,
+		messages,
+		context,
+	);
+	let failed = false;
+	await runtime.hooks.each("beforeDispatch", async (hook) => {
+		if (failed) return;
+		failed = true;
+		const ref = { provider: model.provider, modelId: model.id };
+		const policy = compactionPolicy(runtime.settings, ref, (await runtime.agent(context)).compaction);
+		const threshold =
+			policy.enabled && model.contextWindow > 0
+				? Math.max(0, model.contextWindow - policy.reserveTokens)
+				: undefined;
+		const current = request.transcript;
+		const replacement = await hook(
+			{ messages: current.messages, budget: estimateContextTokens(current), threshold },
+			runtime,
+			context,
+		);
+		if (replacement !== undefined && replacement.messages !== current.messages) {
+			request.transcript = replaceMessages(current, replacement.messages);
+			const tailOnly =
+				replacement.transient &&
+				replacement.messages.length === current.messages.length &&
+				replacement.messages.every(
+					(message, i) => i === current.messages.length - 1 || message === current.messages[i],
+				);
+			if (!tailOnly) request.binding = undefined;
+		}
+		failed = false;
+	});
+	if (failed) throw new Error("Request projection failed");
+	return request;
+}
+
 /** The `beforeProviderRequest` replacement chain over one provider request body. */
 async function providerPayload(
 	runtime: Runtime,
@@ -762,7 +842,7 @@ async function streamResponse(
 	runtime: Runtime,
 	model: Model<Api>,
 	messages: readonly Message[],
-	options: SimpleStreamOptions,
+	options: ModelsSimpleStreamOptions,
 	attempt: number,
 	context: Context,
 ): Promise<AssistantMessage> {
@@ -825,6 +905,30 @@ async function streamResponse(
 	}
 }
 
+/** Overflow needs compaction. A durable repair changes the request; other retries spend the ordinary retry budget. */
+async function nextRetry(
+	runtime: Runtime,
+	message: AssistantMessage,
+	attempt: number,
+	context: Context,
+): Promise<number | undefined> {
+	let repaired = false;
+	await runtime.hooks.each("recoverRequest", async (hook) => {
+		if (!repaired) repaired = (await hook(message, runtime, context)) === true;
+	});
+	if (repaired) return 0;
+	const policy = runtime.settings.retry;
+	if (!policy.enabled || attempt > policy.maxRetries) return;
+	let delay: number | undefined;
+	await runtime.hooks.each("retryAfter", async (hook) => {
+		if (delay !== undefined) return;
+		const ms = hook(message, attempt);
+		if (ms !== undefined && Number.isSafeInteger(ms) && ms >= 0) delay = ms;
+	});
+	if (delay === undefined && isRetryableAssistantError(message)) delay = retryDelayMs(policy, attempt);
+	return delay === undefined ? undefined : runtime.now() + delay;
+}
+
 /** Classify a terminal provider message in one commit that also clears the partial. */
 async function classify(
 	runtime: Runtime,
@@ -866,7 +970,7 @@ async function classify(
 		return startToolRound(runtime, request, message, calls, context);
 	}
 	if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
-		return answer(runtime, message, context);
+		return answer(runtime, message, context, request.binding);
 	}
 	// The retry and compaction policies govern the next attempt, so they are read now rather than pinned at preparation.
 	const settings = runtime.settings;
@@ -890,15 +994,10 @@ async function classify(
 			return;
 		}
 	}
-	const policy = settings.retry;
-	// An overflow is never retried: only a compaction can make the next request fit.
-	const retry =
-		message.stopReason === "error" &&
-		!overflow &&
-		isRetryableAssistantError(message) &&
-		policy.enabled &&
-		attempt <= policy.maxRetries;
-	const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+	const deadline =
+		message.stopReason === "error" && !overflow ? await nextRetry(runtime, message, attempt, context) : undefined;
+	const retry = deadline !== undefined;
+	const until = deadline ?? 0;
 	await runtime.commit(async (tx): Promise<Next> => {
 		// Read before the first table write; only a failure uses it.
 		const failure = retry ? undefined : await prepareFailure(tx, runtime);
@@ -930,7 +1029,12 @@ async function classify(
  * `afterRun` hooks selected the run waits for the tasks they ask for, in `finish` and `drain`, before the final
  * boundary; without, selected user items start the next run now.
  */
-async function answer(runtime: Runtime, message: AssistantMessage, context: Context): Promise<void> {
+async function answer(
+	runtime: Runtime,
+	message: AssistantMessage,
+	context: Context,
+	binding?: BoundRequest,
+): Promise<void> {
 	let decided = false;
 	let continuation: UserInput | undefined;
 	const prepared: PreparedTask[] = [];
@@ -947,7 +1051,7 @@ async function answer(runtime: Runtime, message: AssistantMessage, context: Cont
 		// The answer waits for its deciders: appended, no boundary, the inputs still open.
 		await runtime.commit(async (tx): Promise<Next> => {
 			const live = await tx.doc(LiveDoc, conversationId);
-			const entry = await appendAssistant(tx, conversationId, message);
+			const entry = await appendAssistant(tx, conversationId, message, binding);
 			const tasks = await createHookTasks(tx, runtime, prepared);
 			delete live.generation;
 			if (live.run?.taskId === runtime.taskId) live.run.yield = { answer: entry.id, tasks };
@@ -961,7 +1065,7 @@ async function answer(runtime: Runtime, message: AssistantMessage, context: Cont
 		// Queue modes are read on the Session line, when the boundary is decided.
 		const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
 		const live = await tx.doc(LiveDoc, conversationId);
-		const entry = await appendAssistant(tx, conversationId, message);
+		const entry = await appendAssistant(tx, conversationId, message, binding);
 		return concludeAnswer(tx, runtime, live, boundary, entry.id, continuation, afterRun);
 	}, context);
 }
@@ -1177,7 +1281,7 @@ async function startToolRound(
 		);
 	await runtime.commit(async (tx): Promise<Next> => {
 		const live = await tx.doc(LiveDoc, conversationId);
-		const entry = await appendAssistant(tx, conversationId, message);
+		const entry = await appendAssistant(tx, conversationId, message, request.binding);
 		const slots: ToolSlot[] = [];
 		const tools: TaskId<ToolTaskResult>[] = [];
 		const pending: string[] = [];
@@ -1331,9 +1435,16 @@ async function appendAssistant(
 	tx: Tx,
 	conversationId: ConversationId,
 	message: AssistantMessage,
+	binding?: BoundRequest,
 ): Promise<TypedEntry<never>> {
+	// Even a same-length edit can change the prefix between dispatch and this commit.
+	if (binding && (await tx.latestEntryId(conversationId)) !== binding.cutoff) binding = undefined;
 	await recordUsage(tx, conversationId, "models", `${message.provider}/${message.model}`, message.usage);
-	return tx.appendEntry(AssistantEntry, conversationId, { model: [message] });
+	const entry = await tx.appendEntry(AssistantEntry, conversationId, { model: [message] });
+	if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
+		await bindMeasurement(tx, conversationId, entry.id, message, binding);
+	}
+	return entry;
 }
 
 /**
